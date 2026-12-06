@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, Lock, Mail, User, AlertCircle, ArrowRight } from 'lucide-react';
+import { Shield, Lock, Mail, User, AlertCircle, ArrowRight, KeyRound } from 'lucide-react';
 import { useClub } from '../../context/ClubContext';
+import { supabaseConfigError } from '../../lib/supabaseClient';
 
 export const AuthScreen: React.FC = () => {
   const { signInWithEmail, signUpWithEmail } = useClub();
@@ -8,8 +9,9 @@ export const AuthScreen: React.FC = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [workspaceCode, setWorkspaceCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(supabaseConfigError);
   const [message, setMessage] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -35,7 +37,12 @@ export const AuthScreen: React.FC = () => {
       if (tab === 'signin') {
         await signInWithEmail(email.trim(), password);
       } else {
-        await signUpWithEmail(email.trim(), password, fullName.trim());
+        await signUpWithEmail(
+          email.trim(),
+          password,
+          fullName.trim(),
+          workspaceCode.trim() || undefined,
+        );
         setMessage(
           'Account created. Check your inbox if email confirmation is enabled in Supabase, then sign in.',
         );
@@ -111,22 +118,40 @@ export const AuthScreen: React.FC = () => {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             {tab === 'signup' && (
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Full Name
-                </label>
-                <div className="relative">
-                  <User className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
-                  <input
-                    type="text"
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Ayman Chowdhury"
-                    className="input-field pl-10"
-                    required
-                  />
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Full Name
+                  </label>
+                  <div className="relative">
+                    <User className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
+                    <input
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="e.g. Ayman Chowdhury"
+                      className="input-field pl-10"
+                      required
+                    />
+                  </div>
                 </div>
-              </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Workspace Invite Code <span className="text-slate-500">(Optional)</span>
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
+                    <input
+                      type="text"
+                      value={workspaceCode}
+                      onChange={(e) => setWorkspaceCode(e.target.value.toUpperCase())}
+                      placeholder="Leave blank to join main club"
+                      className="input-field pl-10 font-mono uppercase"
+                    />
+                  </div>
+                </div>
+              </>
             )}
 
             <div>

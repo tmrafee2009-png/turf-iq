@@ -2,9 +2,14 @@ import React, { useState } from 'react';
 import { z } from 'zod';
 import {
   Bot,
+  Check,
+  CloudUpload,
+  Copy,
   Database,
   Download,
+  KeyRound,
   Palette,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -47,13 +52,20 @@ const BackupSchema = z.object({
 export const SettingsPage: React.FC = () => {
   const {
     mode,
+    connectionState,
+    lastSyncedAt,
     dataset,
     currentProfile,
     playerStats,
     isAdmin,
     isDemoSampleLoaded,
+    localMigrationInfo,
     updateTeamSettings,
     updateMemberRole,
+    joinWorkspaceByCode,
+    regenerateWorkspaceCode,
+    migrateLocalStorageToCloud,
+    clearLocalMigrationCache,
     switchDemoRole,
     loadDemoSample,
     resetDemoToEmpty,
@@ -83,6 +95,13 @@ export const SettingsPage: React.FC = () => {
   const [aiProxyUrl, setAiProxyUrl] = useState(initialAi.proxyUrl);
 
   const [guideOpen, setGuideOpen] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [joiningWorkspace, setJoiningWorkspace] = useState(false);
+  const [rotatingCode, setRotatingCode] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [migratingLocal, setMigratingLocal] = useState(false);
+  const [applyLocalBranding, setApplyLocalBranding] = useState(false);
+  const [clearLocalAfter, setClearLocalAfter] = useState(false);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -199,12 +218,15 @@ export const SettingsPage: React.FC = () => {
           <div className="text-xs space-y-1">
             <p className="font-bold text-white text-sm">
               {mode === 'supabase'
-                ? 'Connected to Supabase Cloud Persistence & RLS Auth'
+                ? `Connected to Supabase Cloud Persistence (${connectionState.toUpperCase()})`
                 : 'Running in Local Demo Mode (Browser localStorage Only)'}
             </p>
             <p className="text-slate-400">
               Active User: <strong className="text-slate-200">{currentProfile?.full_name}</strong> •
               Role: <strong className="text-turf-400 uppercase">{currentProfile?.role}</strong>
+              {mode === 'supabase' && lastSyncedAt && (
+                <> • Last Sync: <span className="font-mono">{new Date(lastSyncedAt).toLocaleTimeString()}</span></>
+              )}
             </p>
           </div>
         </div>
@@ -238,6 +260,187 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Shared Team Workspace & Safe LocalStorage Cloud Migration (Supabase Mode) */}
+      {mode === 'supabase' && (
+        <div id="migration" className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="card-surface p-5 space-y-4">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-turf-400" />
+              Shared Team Workspace Sync
+            </h2>
+            <p className="text-xs text-slate-400">
+              Share this invite code with teammates on other phones or laptops so they join the
+              exact same Turf IQ workspace with live Realtime updates.
+            </p>
+
+            <div className="rounded-xl border border-slate-800 bg-navy-900/80 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-[10px] uppercase text-slate-500 font-semibold">
+                  Workspace Invite Code
+                </p>
+                <p className="font-mono text-lg font-extrabold tracking-widest text-turf-400">
+                  {dataset.team.workspace_code || 'PRIMARY'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {dataset.team.workspace_code && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(dataset.team.workspace_code || '');
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 2000);
+                    }}
+                    className="btn-secondary text-xs py-1.5 px-3"
+                  >
+                    {copiedCode ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedCode ? 'Copied' : 'Copy'}
+                  </button>
+                )}
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={rotatingCode}
+                    onClick={async () => {
+                      setRotatingCode(true);
+                      try {
+                        await regenerateWorkspaceCode();
+                      } catch (err) {
+                        notify('error', err instanceof Error ? err.message : 'Failed to rotate code.');
+                      } finally {
+                        setRotatingCode(false);
+                      }
+                    }}
+                    className="btn-ghost text-xs py-1.5 px-2.5"
+                    title="Rotate invite code"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${rotatingCode ? 'animate-spin' : ''}`} />
+                    Rotate
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!joinCodeInput.trim()) return;
+                setJoiningWorkspace(true);
+                try {
+                  await joinWorkspaceByCode(joinCodeInput.trim());
+                  setJoinCodeInput('');
+                } catch (err) {
+                  notify('error', err instanceof Error ? err.message : 'Unable to join workspace.');
+                } finally {
+                  setJoiningWorkspace(false);
+                }
+              }}
+              className="flex flex-wrap items-center gap-2 pt-1"
+            >
+              <input
+                type="text"
+                value={joinCodeInput}
+                onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                placeholder="Enter another workspace code..."
+                className="input-field flex-1 font-mono uppercase text-xs"
+              />
+              <button type="submit" disabled={joiningWorkspace} className="btn-secondary text-xs py-2">
+                {joiningWorkspace ? 'Joining...' : 'Switch Workspace'}
+              </button>
+            </form>
+          </div>
+
+          <div className="card-surface p-5 space-y-4">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <CloudUpload className="h-4 w-4 text-sky-400" />
+              Local Browser Data Migration
+            </h2>
+            {localMigrationInfo.hasData ? (
+              <>
+                <p className="text-xs text-slate-300">
+                  Found existing localStorage data on this browser:{' '}
+                  <strong className="text-white">{localMigrationInfo.playerCount} player(s)</strong>,{' '}
+                  <strong className="text-white">{localMigrationInfo.matchCount} match(es)</strong>, and{' '}
+                  <strong className="text-white">{localMigrationInfo.eventCount} event(s)</strong>.
+                </p>
+
+                {localMigrationInfo.migratedInfo && (
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-200">
+                    Previously migrated {localMigrationInfo.migratedInfo.playersImported} players &amp;{' '}
+                    {localMigrationInfo.migratedInfo.matchesImported} matches on{' '}
+                    {new Date(localMigrationInfo.migratedInfo.migratedAt).toLocaleString()}.
+                    Re-running safely skips duplicates.
+                  </div>
+                )}
+
+                <div className="space-y-2 text-xs text-slate-300">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={applyLocalBranding}
+                      onChange={(e) => setApplyLocalBranding(e.target.checked)}
+                      className="rounded border-slate-700 bg-navy-900"
+                    />
+                    Also overwrite cloud team branding &amp; scoring rules
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={clearLocalAfter}
+                      onChange={(e) => setClearLocalAfter(e.target.checked)}
+                      className="rounded border-slate-700 bg-navy-900"
+                    />
+                    Clear browser localStorage copy after successful upload
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isAdmin ? (
+                    <button
+                      type="button"
+                      disabled={migratingLocal}
+                      onClick={async () => {
+                        setMigratingLocal(true);
+                        try {
+                          await migrateLocalStorageToCloud({
+                            updateTeamBranding: applyLocalBranding,
+                            clearLocalAfter,
+                          });
+                        } catch (err) {
+                          notify('error', err instanceof Error ? err.message : 'Migration failed.');
+                        } finally {
+                          setMigratingLocal(false);
+                        }
+                      }}
+                      className="btn-primary text-xs"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5" />
+                      {migratingLocal ? 'Migrating...' : 'Migrate Local Data to Cloud'}
+                    </button>
+                  ) : (
+                    <span className="text-xs text-amber-300">
+                      Only a Team Admin can import local data into the shared cloud workspace.
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={clearLocalMigrationCache}
+                    className="btn-ghost text-xs text-slate-400"
+                  >
+                    Discard Local Cache
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-slate-400">
+                No unmigrated local browser demo data found on this device. All changes are stored
+                directly in Supabase and synced across devices.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Team Branding + Scoring Rules */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -716,10 +919,10 @@ export const SettingsPage: React.FC = () => {
               Match History (.csv)
             </button>
 
-            {mode === 'demo' && (
+            {(mode === 'demo' || isAdmin) && (
               <label className="btn-secondary justify-start text-xs cursor-pointer">
                 <Upload className="h-4 w-4 text-emerald-400" />
-                Restore Demo Backup (.json)
+                {mode === 'demo' ? 'Restore Demo Backup (.json)' : 'Import JSON Backup to Cloud'}
                 <input
                   type="file"
                   accept="application/json,.json"

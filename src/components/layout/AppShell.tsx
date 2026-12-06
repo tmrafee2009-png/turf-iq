@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
   Activity,
   Award,
   BarChart3,
   Bot,
   CalendarCheck,
+  Cloud,
+  CloudOff,
   Database,
   History,
   LayoutDashboard,
@@ -13,9 +15,11 @@ import {
   Menu,
   MoreHorizontal,
   PlayCircle,
+  RefreshCw,
   Settings,
   Shield,
   Sparkles,
+  UploadCloud,
   Users,
   Waypoints,
   X,
@@ -50,12 +54,16 @@ const MOBILE_PRIMARY_ROUTES = ['/', '/match-builder', '/live', '/players'];
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
     mode,
+    connectionState,
+    lastSyncedAt,
     dataset,
     currentProfile,
     isAdmin,
     switchDemoRole,
     loadDemoSample,
     isDemoSampleLoaded,
+    localMigrationInfo,
+    refreshData,
     signOut,
     overview,
   } = useClub();
@@ -177,6 +185,63 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Transparent Demo Mode or Cloud Status Top Bar */}
         <header className="no-print sticky top-0 z-30 border-b border-slate-800/80 bg-navy-900/90 backdrop-blur-md">
+          {mode === 'supabase' && (
+            <div className="border-b border-slate-800/70 bg-navy-950/70 px-3 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                {connectionState === 'connected' ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                    <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+                    Cloud Live Sync Active
+                  </span>
+                ) : connectionState === 'connecting' || connectionState === 'reconnecting' ? (
+                  <span className="inline-flex items-center gap-1.5 text-amber-300 font-medium">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                    {connectionState === 'connecting'
+                      ? 'Connecting to workspace...'
+                      : 'Reconnecting Realtime sync...'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-rose-300 font-medium">
+                    <CloudOff className="h-3.5 w-3.5 text-rose-400" />
+                    {connectionState === 'offline' ? 'Offline — changes paused' : 'Sync error'}
+                  </span>
+                )}
+                {dataset.team.workspace_code && (
+                  <span className="hidden sm:inline-flex items-center rounded-md border border-slate-700 bg-navy-900 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                    Code: {dataset.team.workspace_code}
+                  </span>
+                )}
+                {lastSyncedAt && (
+                  <span className="hidden md:inline text-[11px] text-slate-500 tabular-nums">
+                    Synced {new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isAdmin && localMigrationInfo.hasUnmigratedData && (
+                  <Link
+                    to="/settings#migration"
+                    className="inline-flex items-center gap-1 rounded-lg bg-turf-500/20 border border-turf-500/40 px-2.5 py-1 text-[11px] font-semibold text-turf-300 hover:bg-turf-500/30"
+                  >
+                    <UploadCloud className="h-3 w-3" />
+                    Migrate Local Data ({localMigrationInfo.playerCount}p / {localMigrationInfo.matchCount}m)
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void refreshData()}
+                  className="rounded-lg border border-slate-700/80 bg-navy-900 px-2 py-1 text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1"
+                  title="Force refresh from Supabase"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span className="hidden sm:inline">Sync</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {mode === 'demo' && (
             <div className="bg-amber-500/10 border-b border-amber-500/25 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 text-amber-200">
@@ -221,7 +286,64 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {mode === 'demo' && (
+              {mode === 'supabase' && (
+            <div className="border-b border-slate-800/70 bg-navy-950/70 px-3 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                {connectionState === 'connected' ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                    <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+                    Cloud Live Sync Active
+                  </span>
+                ) : connectionState === 'connecting' || connectionState === 'reconnecting' ? (
+                  <span className="inline-flex items-center gap-1.5 text-amber-300 font-medium">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                    {connectionState === 'connecting'
+                      ? 'Connecting to workspace...'
+                      : 'Reconnecting Realtime sync...'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-rose-300 font-medium">
+                    <CloudOff className="h-3.5 w-3.5 text-rose-400" />
+                    {connectionState === 'offline' ? 'Offline — changes paused' : 'Sync error'}
+                  </span>
+                )}
+                {dataset.team.workspace_code && (
+                  <span className="hidden sm:inline-flex items-center rounded-md border border-slate-700 bg-navy-900 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                    Code: {dataset.team.workspace_code}
+                  </span>
+                )}
+                {lastSyncedAt && (
+                  <span className="hidden md:inline text-[11px] text-slate-500 tabular-nums">
+                    Synced {new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isAdmin && localMigrationInfo.hasUnmigratedData && (
+                  <Link
+                    to="/settings#migration"
+                    className="inline-flex items-center gap-1 rounded-lg bg-turf-500/20 border border-turf-500/40 px-2.5 py-1 text-[11px] font-semibold text-turf-300 hover:bg-turf-500/30"
+                  >
+                    <UploadCloud className="h-3 w-3" />
+                    Migrate Local Data ({localMigrationInfo.playerCount}p / {localMigrationInfo.matchCount}m)
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void refreshData()}
+                  className="rounded-lg border border-slate-700/80 bg-navy-900 px-2 py-1 text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1"
+                  title="Force refresh from Supabase"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span className="hidden sm:inline">Sync</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {mode === 'demo' && (
                 <button
                   type="button"
                   onClick={() => switchDemoRole(isAdmin ? 'player' : 'admin')}

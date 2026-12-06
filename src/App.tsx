@@ -2,6 +2,7 @@ import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { Activity, AlertTriangle, RefreshCw } from 'lucide-react';
 import { ClubProvider, useClub } from './context/ClubContext';
+import { supabaseConfigError } from './lib/supabaseClient';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { AppShell } from './components/layout/AppShell';
 import { ToastContainer } from './components/common/ToastContainer';
@@ -52,6 +53,20 @@ const MatchBuilderRoute: React.FC = () => {
 
 const AppContent: React.FC = () => {
   const { authLoading, isAuthenticated, loading, error, refreshData, mode } = useClub();
+
+  if (supabaseConfigError) {
+    return (
+      <div className="min-h-screen bg-navy-900 flex items-center justify-center p-4">
+        <div className="max-w-lg w-full card-surface border-rose-500/40 p-6 space-y-3 text-sm text-rose-100">
+          <div className="flex items-center gap-2 font-bold text-rose-300">
+            <AlertTriangle className="h-5 w-5 shrink-0" />
+            <span>Supabase Configuration Error</span>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">{supabaseConfigError}</p>
+        </div>
+      </div>
+    );
+  }
 
   if (authLoading) {
     return (

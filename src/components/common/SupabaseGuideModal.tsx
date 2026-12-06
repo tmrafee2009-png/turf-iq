@@ -34,6 +34,7 @@ export const SupabaseGuideModal: React.FC<{ open: boolean; onClose: () => void }
               <li>supabase/migrations/001_initial_schema.sql</li>
               <li>supabase/migrations/002_rls_policies.sql</li>
               <li>supabase/migrations/003_storage_buckets.sql</li>
+              <li>supabase/migrations/004_realtime_and_workspaces.sql</li>
             </ul>
           </div>
         </div>
@@ -48,8 +49,11 @@ export const SupabaseGuideModal: React.FC<{ open: boolean; onClose: () => void }
             </p>
             <pre className="mt-2 overflow-x-auto rounded-lg bg-navy-950 border border-slate-800 p-3 font-mono text-[11px] text-slate-200">
 {`VITE_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
-VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY`}
+VITE_SUPABASE_ANON_KEY=YOUR_PUBLIC_ANON_KEY`}
             </pre>
+            <p className="mt-1.5 text-[11px] text-rose-300/90">
+              Never place <code className="font-mono">service_role</code> or secret keys in frontend env vars.
+            </p>
           </div>
         </div>
 

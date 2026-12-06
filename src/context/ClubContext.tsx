@@ -1,15 +1,33 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   createDemoSampleDataset,
   createEmptyDataset,
 } from '../data/demoSample';
-import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
 import {
+  isSupabaseConfigured,
+  supabase,
+  supabaseConfigError,
+} from '../lib/supabaseClient';
+import {
+  clearLocalDemoCache,
   fetchSupabaseDataset,
+  inspectLocalStorageData,
   loadDemoDataset,
   makeId,
+  markLocalStorageMigrated,
+  migrateDatasetToSupabase,
   saveDemoDataset,
   uploadMediaToSupabase,
+  type LocalStorageInspection,
+  type MigrationSummary,
 } from '../services/repository';
 import type {
   ActivityItem,
@@ -41,8 +59,18 @@ export interface ToastMessage {
   text: string;
 }
 
+export type SyncConnectionState =
+  | 'demo'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'offline'
+  | 'error';
+
 interface ClubContextValue {
   mode: 'supabase' | 'demo';
+  connectionState: SyncConnectionState;
+  lastSyncedAt: string | null;
   loading: boolean;
   authLoading: boolean;
   isAuthenticated: boolean;
@@ -51,6 +79,7 @@ interface ClubContextValue {
   currentProfile: Profile | null;
   isAdmin: boolean;
   isDemoSampleLoaded: boolean;
+  localMigrationInfo: LocalStorageInspection;
   playerStats: ComputedPlayerStats[];
   overview: TeamOverviewStats;
   chemistryPairs: ChemistryPair[];
@@ -59,10 +88,22 @@ interface ClubContextValue {
   notify: (type: ToastMessage['type'], text: string) => void;
   refreshData: () => Promise<void>;
 
-  // Auth & Demo controls
+  // Auth, Workspace & Migration controls
   signInWithEmail: (email: string, password: string) => Promise<void>;
-  signUpWithEmail: (email: string, password: string, fullName: string) => Promise<void>;
+  signUpWithEmail: (
+    email: string,
+    password: string,
+    fullName: string,
+    workspaceCode?: string,
+  ) => Promise<void>;
   signOut: () => Promise<void>;
+  joinWorkspaceByCode: (code: string) => Promise<void>;
+  regenerateWorkspaceCode: () => Promise<string>;
+  migrateLocalStorageToCloud: (options?: {
+    updateTeamBranding?: boolean;
+    clearLocalAfter?: boolean;
+  }) => Promise<MigrationSummary>;
+  clearLocalMigrationCache: () => void;
   switchDemoRole: (role: UserRole, linkedPlayerId?: string | null) => void;
   loadDemoSample: () => void;
   resetDemoToEmpty: () => void;
@@ -164,6 +205,18 @@ function recalculateScoresFromEvents(events: MatchEvent[]): { scoreA: number; sc
   return { scoreA, scoreB };
 }
 
+function upsertById<T extends { id: string }>(
+  list: T[],
+  item: T,
+  prependOnInsert = false,
+): T[] {
+  const exists = list.some((entry) => entry.id === item.id);
+  if (exists) {
+    return list.map((entry) => (entry.id === item.id ? item : entry));
+  }
+  return prependOnInsert ? [item, ...list] : [...list, item];
+}
+
 export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const mode: 'supabase' | 'demo' = isSupabaseConfigured ? 'supabase' : 'demo';
   const [dataset, setDataset] = useState<TurfDataset>(() =>
@@ -175,8 +228,22 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(mode === 'supabase');
   const [authLoading, setAuthLoading] = useState<boolean>(mode === 'supabase');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(supabaseConfigError);
+  const [connectionState, setConnectionState] = useState<SyncConnectionState>(() => {
+    if (supabaseConfigError) return 'error';
+    if (mode === 'demo') return 'demo';
+    return typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connecting';
+  });
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [localMigrationInfo, setLocalMigrationInfo] = useState<LocalStorageInspection>(() =>
+    inspectLocalStorageData(),
+  );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const matchIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    matchIdsRef.current = new Set(dataset.matches.map((m) => m.id));
+  }, [dataset.matches]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -230,7 +297,7 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (data) {
           setDataset((prev) => ({
             ...prev,
-            activities: [data as ActivityItem, ...prev.activities].slice(0, 50),
+            activities: upsertById(prev.activities, data as ActivityItem, true).slice(0, 50),
           }));
         }
       }
@@ -246,6 +313,7 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!prev) return loaded.profiles[0] ?? null;
         return loaded.profiles.find((p) => p.id === prev.id) ?? loaded.profiles[0] ?? null;
       });
+      setConnectionState('demo');
       setLoading(false);
       return;
     }
@@ -261,9 +329,15 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const { dataset: fetched, currentProfile: prof } = await fetchSupabaseDataset(sessionUserId);
       setDataset(fetched);
       setCurrentProfile(prof);
+      setLastSyncedAt(new Date().toISOString());
+      setLocalMigrationInfo(inspectLocalStorageData());
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setConnectionState('offline');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load club data from Supabase.';
       setError(msg);
+      setConnectionState('error');
       notify('error', msg);
     } finally {
       setLoading(false);
@@ -302,24 +376,342 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } else if (mode === 'supabase' && !sessionUserId) {
       setLoading(false);
       setCurrentProfile(null);
+      setConnectionState(supabaseConfigError ? 'error' : 'offline');
     }
   }, [mode, refreshData, sessionUserId]);
 
+  // Network online/offline listeners + automatic resync on reconnect
+  useEffect(() => {
+    if (mode !== 'supabase') return;
+    const handleOffline = () => setConnectionState('offline');
+    const handleOnline = () => {
+      setConnectionState('reconnecting');
+      if (sessionUserId) {
+        void refreshData();
+      }
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [mode, refreshData, sessionUserId]);
+
+  // Supabase Realtime multi-device workspace sync
+  useEffect(() => {
+    if (mode !== 'supabase' || !supabase || !sessionUserId || !currentProfile?.team_id) {
+      return;
+    }
+
+    const teamId = currentProfile.team_id;
+    setConnectionState((prev) => (prev === 'offline' ? 'offline' : 'connecting'));
+
+    const markSynced = () => setLastSyncedAt(new Date().toISOString());
+
+    const channel = supabase
+      .channel(`turf-iq-workspace-${teamId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'teams', filter: `id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'UPDATE' && payload.new) {
+            setDataset((prev) => ({ ...prev, team: payload.new as Team }));
+            markSynced();
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'players', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as Player;
+            setDataset((prev) => ({
+              ...prev,
+              players: upsertById(prev.players, row).sort((a, b) => a.name.localeCompare(b.name)),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<Player>)?.id;
+            if (!oldId) return;
+            setDataset((prev) => ({
+              ...prev,
+              players: prev.players.filter((p) => p.id !== oldId),
+              matchPlayers: prev.matchPlayers.map((mp) =>
+                mp.player_id === oldId ? { ...mp, player_id: null } : mp,
+              ),
+              matchEvents: prev.matchEvents.map((me) => ({
+                ...me,
+                player_id: me.player_id === oldId ? null : me.player_id,
+                assist_player_id: me.assist_player_id === oldId ? null : me.assist_player_id,
+                secondary_player_id: me.secondary_player_id === oldId ? null : me.secondary_player_id,
+              })),
+              motmVotes: prev.motmVotes.map((mv) =>
+                mv.nominee_player_id === oldId ? { ...mv, nominee_player_id: null } : mv,
+              ),
+              potmVotes: prev.potmVotes.map((pv) =>
+                pv.nominee_player_id === oldId ? { ...pv, nominee_player_id: null } : pv,
+              ),
+              profiles: prev.profiles.map((prof) =>
+                prof.linked_player_id === oldId ? { ...prof, linked_player_id: null } : prof,
+              ),
+              availability: prev.availability.filter((av) => av.player_id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'matches', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as Match;
+            matchIdsRef.current.add(row.id);
+            setDataset((prev) => ({
+              ...prev,
+              matches: upsertById(prev.matches, row, true).sort((a, b) =>
+                b.match_date.localeCompare(a.match_date),
+              ),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<Match>)?.id;
+            if (!oldId) return;
+            matchIdsRef.current.delete(oldId);
+            setDataset((prev) => ({
+              ...prev,
+              matches: prev.matches.filter((m) => m.id !== oldId),
+              matchPlayers: prev.matchPlayers.filter((mp) => mp.match_id !== oldId),
+              matchEvents: prev.matchEvents.filter((me) => me.match_id !== oldId),
+              availability: prev.availability.filter((av) => av.match_id !== oldId),
+              motmVotes: prev.motmVotes.filter((mv) => mv.match_id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'profiles', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as Profile;
+            setDataset((prev) => ({
+              ...prev,
+              profiles: upsertById(prev.profiles, row),
+            }));
+            if (row.id === sessionUserId) {
+              setCurrentProfile(row);
+            }
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<Profile>)?.id;
+            if (!oldId) return;
+            setDataset((prev) => ({
+              ...prev,
+              profiles: prev.profiles.filter((p) => p.id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'announcements', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as Announcement;
+            setDataset((prev) => ({
+              ...prev,
+              announcements: upsertById(prev.announcements, row, true),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<Announcement>)?.id;
+            if (!oldId) return;
+            setDataset((prev) => ({
+              ...prev,
+              announcements: prev.announcements.filter((a) => a.id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'activities', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const row = payload.new as ActivityItem;
+            setDataset((prev) => ({
+              ...prev,
+              activities: upsertById(prev.activities, row, true).slice(0, 50),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<ActivityItem>)?.id;
+            if (!oldId) return;
+            setDataset((prev) => ({
+              ...prev,
+              activities: prev.activities.filter((a) => a.id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'potm_votes', filter: `team_id=eq.${teamId}` },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as TurfDataset['potmVotes'][number];
+            setDataset((prev) => ({
+              ...prev,
+              potmVotes: upsertById(prev.potmVotes, row),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = (payload.old as Partial<TurfDataset['potmVotes'][number]>)?.id;
+            if (!oldId) return;
+            setDataset((prev) => ({
+              ...prev,
+              potmVotes: prev.potmVotes.filter((v) => v.id !== oldId),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_players' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as MatchPlayer;
+            if (!matchIdsRef.current.has(row.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              matchPlayers: upsertById(prev.matchPlayers, row),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as Partial<MatchPlayer>;
+            if (!oldRow?.id) return;
+            if (oldRow.match_id && !matchIdsRef.current.has(oldRow.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              matchPlayers: prev.matchPlayers.filter((mp) => mp.id !== oldRow.id),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_events' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as MatchEvent;
+            if (!matchIdsRef.current.has(row.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              matchEvents: upsertById(prev.matchEvents, row).sort((a, b) => a.minute - b.minute),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as Partial<MatchEvent>;
+            if (!oldRow?.id) return;
+            if (oldRow.match_id && !matchIdsRef.current.has(oldRow.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              matchEvents: prev.matchEvents.filter((me) => me.id !== oldRow.id),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_availability' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as MatchAvailability;
+            if (!matchIdsRef.current.has(row.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              availability: upsertById(prev.availability, row),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as Partial<MatchAvailability>;
+            if (!oldRow?.id) return;
+            if (oldRow.match_id && !matchIdsRef.current.has(oldRow.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              availability: prev.availability.filter((av) => av.id !== oldRow.id),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'motm_votes' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as TurfDataset['motmVotes'][number];
+            if (!matchIdsRef.current.has(row.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              motmVotes: upsertById(prev.motmVotes, row),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as Partial<TurfDataset['motmVotes'][number]>;
+            if (!oldRow?.id) return;
+            if (oldRow.match_id && !matchIdsRef.current.has(oldRow.match_id)) return;
+            setDataset((prev) => ({
+              ...prev,
+              motmVotes: prev.motmVotes.filter((mv) => mv.id !== oldRow.id),
+            }));
+          }
+          markSynced();
+        },
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setConnectionState(
+            typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connected',
+          );
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setConnectionState('reconnecting');
+        } else if (status === 'CLOSED') {
+          setConnectionState(
+            typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting',
+          );
+        }
+      });
+
+    return () => {
+      void supabase?.removeChannel(channel);
+    };
+  }, [currentProfile?.team_id, mode, sessionUserId]);
+
   const signInWithEmail = useCallback(async (email: string, password: string) => {
-    if (!supabase) throw new Error('Supabase is not configured.');
+    if (!supabase) throw new Error(supabaseConfigError || 'Supabase is not configured.');
     const { error: err } = await supabase.auth.signInWithPassword({ email, password });
     if (err) throw new Error(err.message);
   }, []);
 
-  const signUpWithEmail = useCallback(async (email: string, password: string, fullName: string) => {
-    if (!supabase) throw new Error('Supabase is not configured.');
-    const { error: err } = await supabase.auth.signUp({
-      email,
-      password,
-      options: { data: { full_name: fullName } },
-    });
-    if (err) throw new Error(err.message);
-  }, []);
+  const signUpWithEmail = useCallback(
+    async (email: string, password: string, fullName: string, workspaceCode?: string) => {
+      if (!supabase) throw new Error(supabaseConfigError || 'Supabase is not configured.');
+      const trimmedCode = workspaceCode?.trim().toUpperCase();
+      const { error: err } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: {
+            full_name: fullName,
+            ...(trimmedCode ? { workspace_code: trimmedCode } : {}),
+          },
+        },
+      });
+      if (err) throw new Error(err.message);
+    },
+    [],
+  );
 
   const signOut = useCallback(async () => {
     if (mode === 'supabase' && supabase) {
@@ -327,8 +719,86 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setSessionUserId(null);
       setCurrentProfile(null);
       setDataset(createEmptyDataset());
+      setConnectionState('offline');
     }
   }, [mode]);
+
+  const joinWorkspaceByCode = useCallback(
+    async (code: string) => {
+      if (mode !== 'supabase' || !supabase || !sessionUserId) {
+        throw new Error('Sign in with Supabase to join a shared workspace.');
+      }
+      const cleaned = code.trim().toUpperCase();
+      if (!cleaned) throw new Error('Enter a workspace invite code.');
+      const { error: rpcErr } = await supabase.rpc('join_workspace_by_code', { p_code: cleaned });
+      if (rpcErr) throw new Error(rpcErr.message);
+      await refreshData();
+      notify('success', `Connected to workspace ${cleaned}.`);
+    },
+    [mode, notify, refreshData, sessionUserId],
+  );
+
+  const regenerateWorkspaceCode = useCallback(async (): Promise<string> => {
+    if (mode !== 'supabase' || !supabase || !currentProfile) {
+      throw new Error('Workspace invite codes are available in Supabase cloud mode.');
+    }
+    const { data, error: rpcErr } = await supabase.rpc('regenerate_workspace_code');
+    if (rpcErr || !data) throw new Error(rpcErr?.message || 'Failed to rotate workspace code.');
+    const nextCode = String(data);
+    setDataset((prev) => ({
+      ...prev,
+      team: { ...prev.team, workspace_code: nextCode },
+    }));
+    notify('success', `Generated new workspace invite code: ${nextCode}`);
+    return nextCode;
+  }, [currentProfile, mode, notify]);
+
+  const migrateLocalStorageToCloud = useCallback<ClubContextValue['migrateLocalStorageToCloud']>(
+    async (options) => {
+      if (mode !== 'supabase' || !currentProfile) {
+        throw new Error('Connect and sign in to Supabase first to migrate local data.');
+      }
+      if (currentProfile.role !== 'admin') {
+        throw new Error('Only a Team Admin can import local data into the shared cloud workspace.');
+      }
+      const inspection = inspectLocalStorageData();
+      if (!inspection.dataset) {
+        throw new Error('No local browser Turf IQ data found to migrate.');
+      }
+      const summary = await migrateDatasetToSupabase({
+        incoming: inspection.dataset,
+        targetTeamId: currentProfile.team_id,
+        currentUserId: currentProfile.id,
+        updateTeamBranding: options?.updateTeamBranding,
+      });
+
+      markLocalStorageMigrated({
+        migratedAt: new Date().toISOString(),
+        targetTeamId: currentProfile.team_id,
+        playersImported: summary.playersImported,
+        matchesImported: summary.matchesImported,
+      });
+
+      if (options?.clearLocalAfter) {
+        clearLocalDemoCache();
+      }
+
+      setLocalMigrationInfo(inspectLocalStorageData());
+      await refreshData();
+      notify(
+        'success',
+        `Migrated ${summary.playersImported} player(s) and ${summary.matchesImported} match(es) to Supabase.`,
+      );
+      return summary;
+    },
+    [currentProfile, mode, notify, refreshData],
+  );
+
+  const clearLocalMigrationCache = useCallback(() => {
+    clearLocalDemoCache();
+    setLocalMigrationInfo(inspectLocalStorageData());
+    notify('info', 'Cleared local browser demo cache.');
+  }, [notify]);
 
   const switchDemoRole = useCallback(
     (role: UserRole, linkedPlayerId?: string | null) => {
@@ -388,12 +858,26 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
         saveDemoDataset(incoming);
         setDataset(incoming);
         setCurrentProfile(incoming.profiles[0] ?? createEmptyDataset().profiles[0]);
+        setLocalMigrationInfo(inspectLocalStorageData());
         notify('success', 'Backup restored into local Demo Sandbox.');
         return;
       }
-      throw new Error('Direct JSON full-database import is restricted to Demo Mode; use CSV/SQL migrations for production Supabase.');
+      if (!currentProfile || currentProfile.role !== 'admin') {
+        throw new Error('Only Team Admins can import JSON backups into the shared cloud workspace.');
+      }
+      const summary = await migrateDatasetToSupabase({
+        incoming,
+        targetTeamId: currentProfile.team_id,
+        currentUserId: currentProfile.id,
+        updateTeamBranding: false,
+      });
+      await refreshData();
+      notify(
+        'success',
+        `Imported ${summary.playersImported} player(s) and ${summary.matchesImported} match(es) into Supabase.`,
+      );
     },
-    [mode, notify],
+    [currentProfile, mode, notify, refreshData],
   );
 
   // PLAYERS
@@ -440,7 +924,10 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .single();
       if (err || !data) throw new Error(err?.message || 'Failed to add player.');
       const created = data as Player;
-      setDataset((prev) => ({ ...prev, players: [...prev.players, created] }));
+      setDataset((prev) => ({
+        ...prev,
+        players: upsertById(prev.players, created).sort((a, b) => a.name.localeCompare(b.name)),
+      }));
       await logActivity('player_added', `Added ${created.name} (${created.preferred_position})`);
       notify('success', `${created.name} added to the squad.`);
       return created;
@@ -605,8 +1092,11 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       setDataset((prev) => ({
         ...prev,
-        matches: [createdMatch, ...prev.matches],
-        matchPlayers: [...prev.matchPlayers, ...createdLineup],
+        matches: upsertById(prev.matches, createdMatch, true),
+        matchPlayers: [
+          ...prev.matchPlayers.filter((mp) => mp.match_id !== createdMatch.id),
+          ...createdLineup,
+        ],
       }));
       await logActivity('match_created', `Created ${createdMatch.format_label} match: ${createdMatch.title}`);
       notify('success', `Match "${createdMatch.title}" saved.`);
@@ -660,17 +1150,27 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (!supabase) throw new Error('Not authenticated.');
-      const { error: delErr } = await supabase.from('match_players').delete().eq('match_id', matchId);
-      if (delErr) throw new Error(delErr.message);
-
       let inserted: MatchPlayer[] = [];
-      if (lineup.length > 0) {
-        const { data, error: insErr } = await supabase
-          .from('match_players')
-          .insert(lineup.map((item) => ({ ...item, match_id: matchId })))
-          .select();
-        if (insErr) throw new Error(insErr.message);
-        inserted = (data ?? []) as MatchPlayer[];
+      const rpcRes = await supabase.rpc('replace_match_lineup', {
+        p_match_id: matchId,
+        p_lineup: lineup,
+      });
+
+      if (!rpcRes.error) {
+        inserted = (rpcRes.data ?? []) as MatchPlayer[];
+      } else {
+        // Fallback when migration 004 RPC is not yet installed
+        const { error: delErr } = await supabase.from('match_players').delete().eq('match_id', matchId);
+        if (delErr) throw new Error(delErr.message);
+
+        if (lineup.length > 0) {
+          const { data, error: insErr } = await supabase
+            .from('match_players')
+            .insert(lineup.map((item) => ({ ...item, match_id: matchId })))
+            .select();
+          if (insErr) throw new Error(insErr.message);
+          inserted = (data ?? []) as MatchPlayer[];
+        }
       }
 
       setDataset((prev) => ({
@@ -745,8 +1245,11 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const { data, error: err } = await supabase.from('match_events').insert(eventInput).select().single();
       if (err || !data) throw new Error(err?.message || 'Failed to save match event.');
       const created = data as MatchEvent;
-      const nextEvents = [...dataset.matchEvents, created];
-      setDataset((prev) => ({ ...prev, matchEvents: [...prev.matchEvents, created] }));
+      const nextEvents = upsertById(dataset.matchEvents, created);
+      setDataset((prev) => ({
+        ...prev,
+        matchEvents: upsertById(prev.matchEvents, created),
+      }));
       await syncScoreFromEvents(eventInput.match_id, nextEvents);
       notify('success', `Recorded ${created.event_type.replace('_', ' ')} (${created.minute}')`);
     },
@@ -860,7 +1363,7 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const created = data as MatchPlayer;
       setDataset((prev) => ({
         ...prev,
-        matchPlayers: [...prev.matchPlayers, created],
+        matchPlayers: upsertById(prev.matchPlayers, created),
       }));
       notify('success', `${created.player_name_snapshot} added to match sheet.`);
     },
@@ -1157,7 +1660,7 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (err || !data) throw new Error(err?.message || 'Failed to post announcement.');
       setDataset((prev) => ({
         ...prev,
-        announcements: [data as Announcement, ...prev.announcements],
+        announcements: upsertById(prev.announcements, data as Announcement, true),
       }));
       await logActivity('announcement', `Posted announcement: ${title}`);
       notify('success', 'Announcement posted.');
@@ -1307,6 +1810,8 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const value: ClubContextValue = {
     mode,
+    connectionState,
+    lastSyncedAt,
     loading,
     authLoading,
     isAuthenticated: mode === 'demo' || Boolean(sessionUserId),
@@ -1315,6 +1820,7 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
     currentProfile,
     isAdmin: (currentProfile?.role ?? 'player') === 'admin',
     isDemoSampleLoaded,
+    localMigrationInfo,
     playerStats,
     overview,
     chemistryPairs,
@@ -1325,6 +1831,10 @@ export const ClubProvider: React.FC<{ children: React.ReactNode }> = ({ children
     signInWithEmail,
     signUpWithEmail,
     signOut,
+    joinWorkspaceByCode,
+    regenerateWorkspaceCode,
+    migrateLocalStorageToCloud,
+    clearLocalMigrationCache,
     switchDemoRole,
     loadDemoSample,
     resetDemoToEmpty,

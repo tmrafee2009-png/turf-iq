@@ -42,6 +42,7 @@ export interface Team {
   id: string;
   name: string;
   slug: string;
+  workspace_code?: string | null;
   logo_url: string | null;
   primary_color: string;
   accent_color: string;
